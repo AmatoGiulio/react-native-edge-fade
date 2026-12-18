@@ -19,12 +19,17 @@ import android.graphics.Shader
 import android.os.Build
 import android.os.Trace
 import android.util.Log
+import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.webkit.WebView
+import android.widget.AbsListView
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
+import android.widget.ScrollView
 import androidx.annotation.RequiresApi
 import androidx.core.graphics.ColorUtils
+import java.util.IdentityHashMap
 import kotlin.math.ceil
 import kotlin.math.roundToInt
 
@@ -252,6 +257,7 @@ class EdgeFadeView(context: Context) : FrameLayout(context) {
 
   private val layoutListener = ViewTreeObserver.OnGlobalLayoutListener {
     webViewScanDirty = true
+    scrollableScanDirty = true
   }
 
   private fun hasWebViewDescendant(): Boolean {
@@ -279,15 +285,112 @@ class EdgeFadeView(context: Context) : FrameLayout(context) {
   // per-frame recording of the children. When a descendant list scrolls, only
   // its own RenderNode is re-rendered — this view's display list (holding the
   // fade composite) is NOT re-executed, so the strip would show stale content
-  // and trail/flick during a fling. Invalidating on every scroll change forces
-  // dispatchDraw to re-record the children at the new offset, keeping the fade
-  // frame-synced with the scroll. postInvalidateOnAnimation coalesces multiple
-  // scroll events into a single invalidation per vsync frame. Gated on an
-  // active fade so idle screens pay nothing.
-  private val scrollListener = ViewTreeObserver.OnScrollChangedListener {
-    if (fadeTop > 0f || fadeBottom > 0f || fadeLeft > 0f || fadeRight > 0f) {
-      invalidate()
+  // and trail/flick during a fling. ViewTreeObserver's scroll listener is
+  // window-wide, so track only scrollable descendants of this view and refresh
+  // when one of them actually scrolled. RecyclerView/AbsListView do not move
+  // their own scrollX/scrollY while scrolling (they offset child views), so
+  // the snapshot also records the first/last child's position and identity.
+  // The descendant list is rebuilt lazily on the next scroll after a
+  // layout/child change, never on every global layout or scroll frame. A
+  // newly discovered scrollable already away from its origin counts as
+  // scrolled so its first frame is not missed; unchanged/removed entries do
+  // not trigger an invalidation on unrelated scrolls.
+  private class ScrollableChild(val view: View) {
+    private val group = view as? ViewGroup
+    private var scrollX = 0
+    private var scrollY = 0
+    private var firstChild: View? = null
+    private var lastChild: View? = null
+    private var firstLeft = 0
+    private var firstTop = 0
+    private var lastLeft = 0
+    private var lastTop = 0
+
+    init { updateSnapshot() }
+
+    fun updateSnapshot(): Boolean {
+      val x = view.scrollX
+      val y = view.scrollY
+      val g = group
+      val count = g?.childCount ?: 0
+      val first = if (g != null && count > 0) g.getChildAt(0) else null
+      val last = if (g != null && count > 0) g.getChildAt(count - 1) else null
+      val fLeft = first?.left ?: 0
+      val fTop = first?.top ?: 0
+      val lLeft = last?.left ?: 0
+      val lTop = last?.top ?: 0
+
+      val changed = x != scrollX || y != scrollY ||
+        first !== firstChild || last !== lastChild ||
+        fLeft != firstLeft || fTop != firstTop ||
+        lLeft != lastLeft || lTop != lastTop
+      if (changed) {
+        scrollX = x
+        scrollY = y
+        firstChild = first
+        lastChild = last
+        firstLeft = fLeft
+        firstTop = fTop
+        lastLeft = lLeft
+        lastTop = lTop
+      }
+      return changed
     }
+  }
+
+  private val scrollableDescendants = ArrayList<ScrollableChild>()
+  private var scrollableScanDirty = true
+
+  private fun isScrollContainer(view: View): Boolean {
+    if (view is ScrollView || view is HorizontalScrollView ||
+        view is AbsListView || view is WebView) {
+      return true
+    }
+    return view.canScrollVertically(1) || view.canScrollVertically(-1) ||
+      view.canScrollHorizontally(1) || view.canScrollHorizontally(-1)
+  }
+
+  // Reuse snapshots by view identity without searching the list for every child.
+  private val previousSnapshots = IdentityHashMap<View, ScrollableChild>()
+
+  private fun rebuildScrollableDescendants(): Boolean {
+    scrollableScanDirty = false
+    for (i in scrollableDescendants.indices) {
+      val entry = scrollableDescendants[i]
+      previousSnapshots[entry.view] = entry
+    }
+    scrollableDescendants.clear()
+    val changed = collectScrollableDescendants(this)
+    previousSnapshots.clear()
+    return changed
+  }
+
+  private fun collectScrollableDescendants(parent: ViewGroup): Boolean {
+    var changed = false
+    for (i in 0 until parent.childCount) {
+      val child = parent.getChildAt(i)
+      if (isScrollContainer(child)) {
+        val existing = previousSnapshots[child]
+        if (existing == null && (child.canScrollVertically(-1) || child.canScrollHorizontally(-1))) {
+          changed = true
+        }
+        scrollableDescendants.add(existing ?: ScrollableChild(child))
+      }
+      if (child is ViewGroup && collectScrollableDescendants(child)) changed = true
+    }
+    return changed
+  }
+
+  private val scrollListener = ViewTreeObserver.OnScrollChangedListener {
+    if (fadeTop <= 0f && fadeBottom <= 0f && fadeLeft <= 0f && fadeRight <= 0f) {
+      return@OnScrollChangedListener
+    }
+    var changed = scrollableScanDirty && rebuildScrollableDescendants()
+    // Refresh all snapshots even if one has already changed.
+    for (i in scrollableDescendants.indices) {
+      if (scrollableDescendants[i].updateSnapshot()) changed = true
+    }
+    if (changed) invalidate()
   }
 
   // ── Lifecycle ─────────────────────────────────────────────────────────────
@@ -297,11 +400,17 @@ class EdgeFadeView(context: Context) : FrameLayout(context) {
     viewTreeObserver.addOnScrollChangedListener(scrollListener)
     viewTreeObserver.addOnGlobalLayoutListener(layoutListener)
     webViewScanDirty = true
+    scrollableScanDirty = true
   }
 
   override fun onDetachedFromWindow() {
-    viewTreeObserver.takeIf { it.isAlive }?.removeOnScrollChangedListener(scrollListener)
-    viewTreeObserver.takeIf { it.isAlive }?.removeOnGlobalLayoutListener(layoutListener)
+    val vto = viewTreeObserver
+    if (vto.isAlive) {
+      vto.removeOnScrollChangedListener(scrollListener)
+      vto.removeOnGlobalLayoutListener(layoutListener)
+    }
+    scrollableDescendants.clear()
+    scrollableScanDirty = true
     topSlot.release()
     bottomSlot.release()
     leftSlot.release()
@@ -317,6 +426,16 @@ class EdgeFadeView(context: Context) : FrameLayout(context) {
     lastLevelRect.forEach { edge -> edge.fill(null) }
     lastBlurEffectRadius = -1f
     super.onDetachedFromWindow()
+  }
+
+  override fun onViewAdded(child: View) {
+    super.onViewAdded(child)
+    scrollableScanDirty = true
+  }
+
+  override fun onViewRemoved(child: View) {
+    super.onViewRemoved(child)
+    scrollableScanDirty = true
   }
 
   // ── Drawing ───────────────────────────────────────────────────────────────
