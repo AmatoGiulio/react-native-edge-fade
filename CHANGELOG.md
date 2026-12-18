@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.3](https://github.com/AmatoGiulio/react-native-edge-fade/compare/v0.2.2...v0.2.3) (2026-12-18)
+
+### Bug Fixes
+
+* **iOS:** Pause blur updates while the view is detached from its window and let the view deallocate by using a weak display link target. ([#9](https://github.com/AmatoGiulio/react-native-edge-fade/issues/9))
+* **Android:** Avoid redrawing active fades when unrelated content scrolls elsewhere in the window. ([#10](https://github.com/AmatoGiulio/react-native-edge-fade/issues/10))
+
 ## [0.2.2](https://github.com/AmatoGiulio/react-native-edge-fade/compare/v0.2.1...v0.2.2) (2026-08-20)
 
 
