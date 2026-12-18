@@ -288,6 +288,40 @@ static NSArray<NSNumber *> *veilLocations(void)
 - (void)invalidateLayer;
 @end
 
+// CADisplayLink retains its target until invalidated. Routing the callback
+// through a weak proxy breaks that retain cycle so the view can deallocate;
+// the link is invalidated in dealloc (and if it ever fires after the view is
+// gone).
+@interface EdgeFadeView (EdgeFadeDisplayLink)
+- (void)_tickBlurBackdrop:(CADisplayLink *)link;
+@end
+
+@interface EdgeFadeDisplayLinkProxy : NSObject
+@property (nonatomic, weak, nullable) EdgeFadeView *view;
+- (instancetype)initWithView:(EdgeFadeView *)view;
+- (void)_displayLinkDidFire:(CADisplayLink *)link;
+@end
+
+@implementation EdgeFadeDisplayLinkProxy
+
+- (instancetype)initWithView:(EdgeFadeView *)view {
+  if (self = [super init]) {
+    _view = view;
+  }
+  return self;
+}
+
+- (void)_displayLinkDidFire:(CADisplayLink *)link {
+  EdgeFadeView *view = self.view;
+  if (!view) {
+    [link invalidate];
+    return;
+  }
+  [view _tickBlurBackdrop:link];
+}
+
+@end
+
 @implementation EdgeFadeView {
   // Mask mode
   EdgeFadeMaskLayer *_maskLayer;
@@ -415,6 +449,9 @@ static NSArray<NSNumber *> *veilLocations(void)
 - (void)didMoveToWindow {
   [super didMoveToWindow];
   [self _syncLayerScales];
+  if (_renderMode == EdgeFadeModeBlur) {
+    [self _ensureDisplayLinkState];
+  }
 }
 
 - (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
@@ -970,15 +1007,20 @@ static NSArray<NSNumber *> *veilLocations(void)
 // and does not change the visual output — it only marks the layer tree as dirty.
 
 - (void)_ensureDisplayLinkState {
-  BOOL needsActive = (_renderMode == EdgeFadeModeBlur && _blurRadius > 0
+  BOOL needsActive = (self.window != nil && _renderMode == EdgeFadeModeBlur && _blurRadius > 0
                       && (_fadeTop > 0 || _fadeBottom > 0 || _fadeLeft > 0 || _fadeRight > 0));
 
-  if (!_displayLink) {
-    _displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(_tickBlurBackdrop:)];
+  if (!needsActive) {
     _displayLink.paused = YES;
+    return;
+  }
+  if (!_displayLink) {
+    EdgeFadeDisplayLinkProxy *proxy = [[EdgeFadeDisplayLinkProxy alloc] initWithView:self];
+    _displayLink = [CADisplayLink displayLinkWithTarget:proxy
+                                               selector:@selector(_displayLinkDidFire:)];
     [_displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
   }
-  _displayLink.paused = !needsActive;
+  _displayLink.paused = NO;
 }
 
 - (void)_tickBlurBackdrop:(CADisplayLink *)link {
